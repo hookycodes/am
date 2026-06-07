@@ -1,0 +1,102 @@
+# Docker build context exclusions
+# These files/directories are not copied into the build context
+
+# Version control
+.git
+.gitignore
+.gitattributes
+.github/
+
+# Documentation
+*.md
+docs/
+doc/
+README*
+LICENSE*
+CHANGELOG*
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+
+# Development
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Node/frontend
+node_modules/
+npm-debug.log*
+yarn-error.log*
+dist/
+.npm/
+
+# Docker
+.dockerignore
+Dockerfile*
+docker-compose*.yml
+.docker/
+
+# CI/CD
+.github/workflows/
+.gitlab-ci.yml
+.travis.yml
+Jenkinsfile
+
+# Logs
+logs/
+*.log
+
+# Cache
+.cache/
+cache/
+
+# IDEs
+*.sublime-project
+*.sublime-workspace
+
+# OS
+Thumbs.db
+Desktop.ini
+
+# Temp
+tmp/
+temp/
+.tmp/
+
+# Sensitive data
+secrets/
+.ssh/
+.gnupg/
+
+# Python packaging
+setup.py.bak
+MANIFEST
+
+# Backup files
+*.bak
+*.backup
+*~

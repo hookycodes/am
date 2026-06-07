@@ -1,0 +1,749 @@
+---
+# ============================================================================
+# Archivematica 1.18.x Production Docker Compose
+# ============================================================================
+#
+# Production-grade multi-platform deployment with integrated initialization
+# and nginx reverse proxy for both Dashboard and Storage Service.
+#
+# Key Features:
+# - Integrated DB initialization (no separate init containers)
+# - Nginx acts as unified reverse proxy for Dashboard + Storage Service
+# - Support for docker-managed, local, NFS, and SMB volumes
+# - Multi-architecture support (arm64 + amd64)
+# - Health checks and resource limits
+# - Automatic TLS certificate handling (optional)
+#
+# Usage:
+#   docker compose -f docker-compose.yml --env-file .env up -d
+#
+# The build context is the parent directory (archivematica/), not the am-production folder.
+# This allows access to src/ and submodules.
+#
+# ============================================================================
+
+name: am-prod
+
+# ============================================================================
+# VOLUMES CONFIGURATION
+# ============================================================================
+#
+# Three volume strategies (controlled via STORAGE_STRATEGY in .env):
+# 1. docker-managed: Internal Docker volumes
+# 2. local-bind: Mount local directories
+# 3. nfs: Mount NFS shares
+# 4. smb: Mount SMB shares (WSL2)
+#
+
+volumes:
+  # =========================================================================
+  # INTERNAL DOCKER-MANAGED VOLUMES (always used)
+  # =========================================================================
+  # These are managed by Docker and not directly accessible from the host
+  
+  am_mysql_data:
+    name: "am-mysql-prod-data"
+  
+  am_elasticsearch_data:
+    name: "am-elasticsearch-prod-data"
+  
+  am_dashboard_frontend_modules:
+    name: "am-dashboard-frontend-modules"
+  
+  am_storage_service_frontend_modules:
+    name: "am-storage-service-frontend-modules"
+
+  # =========================================================================
+  # PERSISTENT DATA VOLUMES (strategy-dependent)
+  # =========================================================================
+  # The actual pipeline and storage locations data can be:
+  # - Docker-managed (development, single-machine)
+  # - Bind-mounted to local directories (production, single-machine)
+  # - Bind-mounted to NFS/SMB (distributed, multi-machine)
+  
+  # Note: When using bind-mount strategy, these volumes will mount
+  # the directories specified in .env (AM_PIPELINE_DATA_PATH, etc.)
+  # instead of being Docker-managed.
+  
+  am_pipeline_data:
+    name: "am-pipeline-prod-data"
+    # Uncomment when using external storage (NFS/SMB/local-bind)
+    # external: true
+  
+  am_storage_locations_data:
+    name: "am-storage-locations-prod-data"
+    # Uncomment when using external storage
+    # external: true
+
+  # =========================================================================
+  # STATIC FILES & MEDIA (served through nginx)
+  # =========================================================================
+  am_dashboard_static:
+    name: "am-dashboard-prod-static"
+  
+  am_dashboard_media:
+    name: "am-dashboard-prod-media"
+  
+  am_storage_service_static:
+    name: "am-storage-service-prod-static"
+  
+  am_storage_service_media:
+    name: "am-storage-service-prod-media"
+
+# ============================================================================
+# SERVICES
+# ============================================================================
+
+services:
+
+  # =========================================================================
+  # MYSQL / PERCONA SERVER DATABASE
+  # =========================================================================
+  mysql:
+    image: percona/percona-server:${MYSQL_IMAGE_VERSION:-8.4.8-8}
+    container_name: am-mysql-prod
+    restart: unless-stopped
+    
+    environment:
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD not set}"
+      MYSQL_DATABASE: "${MYSQL_DATABASE:-MCP}"
+      MYSQL_USER: "${MYSQL_USER:-archivematica}"
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD:?MYSQL_PASSWORD not set}"
+    
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-storage-engine=InnoDB
+      - --max_connections=500
+      - --max_allowed_packet=256M
+      - --innodb_buffer_pool_size=2G
+      - --innodb_log_file_size=512M
+      - --slow_query_log=1
+      - --long_query_time=2
+      - --log_queries_not_using_indexes=1
+
+    volumes:
+      - am_mysql_data:/var/lib/mysql
+      - ${AM_CONFIG_PATH:-.}/mysql/tuning.cnf:/etc/mysql/conf.d/tuning.cnf:ro
+      - ./init-ss-db.sh:/docker-entrypoint-initdb.d/01-init-ss-db.sh:ro
+
+    cap_add:
+      - SYS_NICE
+    security_opt:
+      - seccomp=unconfined
+
+    healthcheck:
+      # Check if MySQL is accepting TCP connections
+      test: ["CMD", "bash", "-c", "mysql -h mysql -u root -p${MYSQL_ROOT_PASSWORD} -e 'SELECT 1;' 2>/dev/null | grep -q '1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+    ports:
+      - '3306:3306' 
+
+    deploy:
+      resources:
+        limits:
+          cpus: "${MYSQL_CPU_LIMIT:-2}"
+          memory: "${MYSQL_MEMORY_LIMIT:-2G}"
+        reservations:
+          cpus: "${MYSQL_CPU_RESERVE:-1}"
+          memory: "${MYSQL_MEMORY_RESERVE:-1G}"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-100m}"
+        max-file: "${LOG_MAX_FILE:-3}"
+
+  # =========================================================================
+  # ELASTICSEARCH - FULL-TEXT SEARCH ENGINE
+  # =========================================================================
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTICSEARCH_VERSION:-8.19.15}
+    container_name: am-elasticsearch-prod
+    restart: unless-stopped
+
+    environment:
+      - node.name=am-node
+      - cluster.name=archivematica-cluster
+      - cluster.routing.allocation.disk.threshold_enabled=true
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.transport.ssl.enabled=false
+      - bootstrap.memory_lock=true
+      - ES_JAVA_OPTS=-Xms${ELASTICSEARCH_JAVA_HEAP_MIN:-512m} -Xmx${ELASTICSEARCH_JAVA_HEAP_MAX:-1g}
+
+    ports:
+      - "${ELASTICSEARCH_PORT:-127.0.0.1:9200}:9200"
+
+    volumes:
+      - am_elasticsearch_data:/usr/share/elasticsearch/data
+      - ${AM_CONFIG_PATH:-.}/elasticsearch/elasticsearch.yml:/usr/share/elasticsearch/config/elasticsearch.yml:ro
+
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health | grep -q yellow || curl -sf http://localhost:9200/_cluster/health | grep -q green"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+    deploy:
+      resources:
+        limits:
+          cpus: "${ELASTICSEARCH_CPU_LIMIT:-2}"
+          memory: "${ELASTICSEARCH_MEMORY_LIMIT:-4G}"
+        reservations:
+          cpus: "${ELASTICSEARCH_CPU_RESERVE:-1}"
+          memory: "${ELASTICSEARCH_MEMORY_RESERVE:-2G}"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-100m}"
+        max-file: "${LOG_MAX_FILE:-3}"
+
+  # =========================================================================
+  # GEARMAN - JOB QUEUE SERVER
+  # =========================================================================
+  gearmand:
+    image: artefactual/gearmand:${GEARMAND_VERSION:-1.1.22.1-alpine}
+    container_name: am-gearmand-prod
+    restart: unless-stopped
+
+    command: --queue-type=builtin --verbose=INFO
+
+    ports:
+      - "${GEARMAN_PORT:-127.0.0.1:4730}:4730"
+
+    healthcheck:
+      test: ["CMD", "gearadmin", "--host=localhost", "--port=4730", "--status"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    deploy:
+      resources:
+        limits:
+          cpus: "${GEARMAN_CPU_LIMIT:-1}"
+          memory: "${GEARMAN_MEMORY_LIMIT:-512M}"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-50m}"
+        max-file: "${LOG_MAX_FILE:-2}"
+
+  # =========================================================================
+  # CLAMAV - ANTIVIRUS SCANNING
+  # =========================================================================
+  clamavd:
+    image: clamav/clamav-debian:${CLAMAV_VERSION:-1.5.2-37}
+    container_name: am-clamavd-prod
+    restart: unless-stopped
+
+    environment:
+      CLAMD_CONF_MaxFileSize: ${CLAMAV_MAX_FILE_SIZE:-100M}
+      CLAMD_CONF_MaxScanSize: ${CLAMAV_MAX_SCAN_SIZE:-100M}
+      CLAMD_CONF_StreamMaxLength: ${CLAMAV_MAX_STREAM_LENGTH:-100M}
+
+    ports:
+      - "${CLAMAV_PORT:-127.0.0.1:3310}:3310"
+
+    volumes:
+      - am_pipeline_data:/var/archivematica/sharedDirectory:ro
+
+    healthcheck:
+      test: ["CMD", "clamdscan", "--version"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+    deploy:
+      resources:
+        limits:
+          cpus: "${CLAMAV_CPU_LIMIT:-2}"
+          memory: "${CLAMAV_MEMORY_LIMIT:-1G}"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-50m}"
+        max-file: "${LOG_MAX_FILE:-2}"
+
+  # =========================================================================
+  # NGINX - REVERSE PROXY & WEB SERVER
+  # =========================================================================
+  # Nginx acts as the unified entry point for both Dashboard and Storage Service
+  # - Routes /admin to Storage Service
+  # - Routes / to Dashboard
+  # - Handles SSL/TLS termination (optional)
+  # - Serves static files
+  #
+  nginx:
+      image: nginx:${NGINX_VERSION:-1.31-alpine}
+      container_name: am-nginx-prod
+      restart: unless-stopped
+
+      ports:
+        # Dashboard (8000 -> 80, 443)
+        - "${NGINX_HTTP_PORT:-80}:80"
+        - "${NGINX_HTTPS_PORT:-443}:443"
+        # Storage Service (8001 -> 81, 444)
+        - "${NGINX_SS_HTTP_PORT:-81}:81"
+        - "${NGINX_SS_HTTPS_PORT:-444}:444"
+
+      volumes:
+        - ${AM_CONFIG_PATH:-.}/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+        - ${AM_CONFIG_PATH:-.}/nginx/conf.d:/etc/nginx/conf.d:ro
+        - ${AM_LOGS_PATH:-.}/nginx:/var/log/nginx
+        # Static files for both services
+        - am_dashboard_static:/var/www/archivematica/dashboard/static:ro
+        - am_dashboard_media:/var/www/archivematica/dashboard/media:ro
+        - am_storage_service_static:/var/www/archivematica/storage_service/static:ro
+        - am_storage_service_media:/var/www/archivematica/storage_service/media:ro
+        # SSL certificates (if enabled)
+        - ${AM_CERTS_PATH:-.}:/etc/nginx/certs:ro
+
+      depends_on:
+        archivematica-dashboard:
+          condition: service_healthy
+        archivematica-storage-service:
+          condition: service_healthy
+
+      healthcheck:
+        # Updated to check ports 80 and 81 inside the container
+        test: ["CMD-SHELL", "wget --quiet --tries=1 --spider http://localhost:80/ || exit 1 && wget --quiet --tries=1 --spider http://localhost:81/ || exit 1"]
+        interval: 30s
+        timeout: 10s
+        retries: 3
+        start_period: 10s
+
+      deploy:
+        resources:
+          limits:
+            cpus: "${NGINX_CPU_LIMIT:-1}"
+            memory: "${NGINX_MEMORY_LIMIT:-512M}"
+          reservations:
+            cpus: "${NGINX_CPU_RESERVE:-0.5}"
+            memory: "${NGINX_MEMORY_RESERVE:-256M}"
+
+      logging:
+        driver: json-file
+        options:
+          max-size: "${LOG_MAX_SIZE:-100m}"
+          max-file: "${LOG_MAX_FILE:-3}"
+
+  # =========================================================================
+  # ARCHIVEMATICA MCP SERVER - PRESERVATION ORCHESTRATOR
+  # =========================================================================
+  archivematica-mcp-server:
+    build:
+      context: ../
+      dockerfile: am-production/Dockerfile
+      args:
+        TARGET: archivematica-mcp-server
+        USER_ID: ${USER_ID:-1000}
+        GROUP_ID: ${GROUP_ID:-1000}
+        UBUNTU_VERSION: ${UBUNTU_VERSION:-24.04}
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.10}
+
+    image: archivematica-mcp-server:prod-latest
+    container_name: am-mcp-server-prod
+    restart: unless-stopped
+    working_dir: /src/src
+
+    # Initialize MCP database schema before starting server
+    entrypoint: >
+      /bin/bash -c "
+        set -e
+        
+        echo '[MCP Server] Waiting for MySQL to be ready on port 3306...'
+        for i in {1..120}; do
+          if python3 -c 'import socket; socket.create_connection((\"mysql\", 3306), timeout=2)' 2>/dev/null; then
+            echo '[MCP Server] MySQL port is open!'
+            break
+          fi
+          if [ \$$i -eq 120 ]; then
+            echo '[MCP Server] ERROR: MySQL did not become ready after 120 attempts.'
+            exit 1
+          fi
+          sleep 2
+        done
+        
+        echo '[MCP Server] Starting MCP Server...'
+        exec python3 -m archivematica.MCPServer.archivematicaMCP
+      "
+
+    environment:
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD not set}"
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY not set}"
+      DJANGO_SETTINGS_MODULE: "archivematica.MCPServer.settings.common"
+      ARCHIVEMATICA_MCPSERVER_CLIENT_USER: "${MYSQL_USER:-archivematica}"
+      ARCHIVEMATICA_MCPSERVER_CLIENT_PASSWORD: "${MYSQL_PASSWORD:?MYSQL_PASSWORD not set}"
+      ARCHIVEMATICA_MCPSERVER_CLIENT_HOST: "mysql"
+      ARCHIVEMATICA_MCPSERVER_CLIENT_DATABASE: "${MYSQL_DATABASE:-MCP}"
+      ARCHIVEMATICA_MCPSERVER_MCPSERVER_MCPARCHIVEMATICASERVER: "gearmand:4730"
+      ARCHIVEMATICA_MCPSERVER_SEARCH_ENABLED: "${ELASTICSEARCH_ENABLED:-true}"
+      ARCHIVEMATICA_MCPSERVER_MCPSERVER_PROMETHEUS_BIND_PORT: "${MCPSERVER_PROMETHEUS_PORT:-7999}"
+      ARCHIVEMATICA_MCPSERVER_MCPSERVER_PROMETHEUS_BIND_ADDRESS: "0.0.0.0"
+
+    volumes:
+      - am_pipeline_data:/var/archivematica/sharedDirectory:rw
+
+    depends_on:
+      mysql:
+        condition: service_healthy
+      gearmand:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      archivematica-dashboard:
+        condition: service_healthy
+
+    deploy:
+      resources:
+        limits:
+          cpus: "${MCPSERVER_CPU_LIMIT:-4}"
+          memory: "${MCPSERVER_MEMORY_LIMIT:-4G}"
+        reservations:
+          cpus: "${MCPSERVER_CPU_RESERVE:-2}"
+          memory: "${MCPSERVER_MEMORY_RESERVE:-2G}"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-100m}"
+        max-file: "${LOG_MAX_FILE:-3}"
+
+  # =========================================================================
+  # ARCHIVEMATICA MCP CLIENT - PROCESSING WORKER
+  # =========================================================================
+  archivematica-mcp-client:
+    build:
+      context: ../
+      dockerfile: am-production/Dockerfile
+      args:
+        TARGET: archivematica-mcp-client
+        USER_ID: ${USER_ID:-1000}
+        GROUP_ID: ${GROUP_ID:-1000}
+        UBUNTU_VERSION: ${UBUNTU_VERSION:-24.04}
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.10}
+
+    image: archivematica-mcp-client:prod-latest
+    container_name: am-mcp-client-prod
+    restart: unless-stopped
+    working_dir: /src/src
+
+    # Initialize MCP database schema before starting client
+    entrypoint: >
+      /bin/bash -c "
+        set -e
+        
+        echo '[MCP Client] Waiting for MySQL to be ready on port 3306...'
+        for i in {1..120}; do
+          if python3 -c 'import socket; socket.create_connection((\"mysql\", 3306), timeout=2)' 2>/dev/null; then
+            echo '[MCP Client] MySQL port is open!'
+            break
+          fi
+          if [ \$$i -eq 120 ]; then
+            echo '[MCP Client] ERROR: MySQL did not become ready after 120 attempts.'
+            exit 1
+          fi
+          sleep 2
+        done
+        
+        echo '[MCP Client] Starting MCP Client...'
+        exec python3 -m archivematica.MCPClient.archivematicaClient
+      "
+
+    environment:
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD not set}"
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY not set}"
+      DJANGO_SETTINGS_MODULE: "archivematica.MCPClient.settings.common"
+      ARCHIVEMATICA_MCPCLIENT_CLIENT_USER: "${MYSQL_USER:-archivematica}"
+      ARCHIVEMATICA_MCPCLIENT_CLIENT_PASSWORD: "${MYSQL_PASSWORD:?MYSQL_PASSWORD not set}"
+      ARCHIVEMATICA_MCPCLIENT_CLIENT_HOST: "mysql"
+      ARCHIVEMATICA_MCPCLIENT_CLIENT_DATABASE: "${MYSQL_DATABASE:-MCP}"
+      ARCHIVEMATICA_MCPCLIENT_MCPCLIENT_MCPARCHIVEMATICASERVER: "gearmand:4730"
+      ARCHIVEMATICA_MCPCLIENT_MCPCLIENT_SEARCH_ENABLED: "${ELASTICSEARCH_ENABLED:-true}"
+      ARCHIVEMATICA_MCPCLIENT_MCPCLIENT_CLAMAV_SERVER: "clamavd:3310"
+      ARCHIVEMATICA_MCPCLIENT_MCPCLIENT_CLAMAV_CLIENT_MAX_FILE_SIZE: "${CLAMAV_MAX_FILE_SIZE:-100}"
+      ARCHIVEMATICA_MCPCLIENT_MCPCLIENT_CLAMAV_CLIENT_MAX_SCAN_SIZE: "${CLAMAV_MAX_SCAN_SIZE:-100}"
+      ARCHIVEMATICA_MCPCLIENT_MCPCLIENT_CLAMAV_CLIENT_MAX_STREAM_LENGTH: "${CLAMAV_MAX_STREAM_LENGTH:-100}"
+      ARCHIVEMATICA_MCPCLIENT_MCPCLIENT_CLAMAV_CLIENT_BACKEND: "clamdscanner"
+      ARCHIVEMATICA_MCPCLIENT_MCPCLIENT_PROMETHEUS_BIND_PORT: "${MCPCLIENT_PROMETHEUS_PORT:-7999}"
+      ARCHIVEMATICA_MCPCLIENT_MCPCLIENT_PROMETHEUS_BIND_ADDRESS: "0.0.0.0"
+
+    volumes:
+      - am_pipeline_data:/var/archivematica/sharedDirectory:rw
+
+    depends_on:
+      mysql:
+        condition: service_started
+      gearmand:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      clamavd:
+        condition: service_healthy
+      archivematica-mcp-server:
+        condition: service_started
+      archivematica-dashboard:
+        condition: service_healthy
+
+    deploy:
+      resources:
+        limits:
+          cpus: "${MCPCLIENT_CPU_LIMIT:-4}"
+          memory: "${MCPCLIENT_MEMORY_LIMIT:-4G}"
+        reservations:
+          cpus: "${MCPCLIENT_CPU_RESERVE:-2}"
+          memory: "${MCPCLIENT_MEMORY_RESERVE:-2G}"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-100m}"
+        max-file: "${LOG_MAX_FILE:-3}"
+
+  # =========================================================================
+  # ARCHIVEMATICA DASHBOARD - WEB INTERFACE
+  # =========================================================================
+  # Dashboard initialization logic:
+  # 1. Run migrations (idempotent, safe to run multiple times)
+  # 2. Collect static files
+  # 3. Compile translations
+  # 4. Start application
+  #
+  archivematica-dashboard:
+    build:
+      context: ../
+      dockerfile: am-production/Dockerfile
+      args:
+        TARGET: archivematica-dashboard
+        USER_ID: ${USER_ID:-1000}
+        GROUP_ID: ${GROUP_ID:-1000}
+        UBUNTU_VERSION: ${UBUNTU_VERSION:-24.04}
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.10}
+
+    image: archivematica-dashboard:prod-latest
+    container_name: am-dashboard-prod
+    restart: unless-stopped
+    working_dir: /src/src
+
+    environment:
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY not set}"
+      DJANGO_SETTINGS_MODULE: "archivematica.dashboard.settings.production"
+      ARCHIVEMATICA_DASHBOARD_DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:-*}"
+      ARCHIVEMATICA_DASHBOARD_DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY not set}"
+      ARCHIVEMATICA_DASHBOARD_DASHBOARD_GEARMAN_SERVER: "gearmand:4730"
+      ARCHIVEMATICA_DASHBOARD_DASHBOARD_ELASTICSEARCH_SERVER: "http://elasticsearch:9200"
+      ARCHIVEMATICA_DASHBOARD_DASHBOARD_PROMETHEUS_ENABLED: "1"
+      ARCHIVEMATICA_DASHBOARD_CLIENT_USER: "${MYSQL_USER:-archivematica}"
+      ARCHIVEMATICA_DASHBOARD_CLIENT_PASSWORD: "${MYSQL_PASSWORD:?MYSQL_PASSWORD not set}"
+      ARCHIVEMATICA_DASHBOARD_CLIENT_HOST: "mysql"
+      ARCHIVEMATICA_DASHBOARD_CLIENT_DATABASE: "${MYSQL_DATABASE:-MCP}"
+      ARCHIVEMATICA_DASHBOARD_SEARCH_ENABLED: "${AM_SEARCH_ENABLED:-true}"
+      ARCHIVEMATICA_DASHBOARD_DASHBOARD_SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-false}"
+      ARCHIVEMATICA_DASHBOARD_DASHBOARD_CSRF_COOKIE_SECURE: "${CSRF_COOKIE_SECURE:-false}"
+      AM_GUNICORN_BIND: "0.0.0.0:${DASHBOARD_INTERNAL_PORT:-8000}"
+      FORWARDED_ALLOW_IPS: "*"
+
+    volumes:
+      - am_pipeline_data:/var/archivematica/sharedDirectory:rw
+      - am_dashboard_frontend_modules:/src/src/archivematica/dashboard/frontend/node_modules
+      - am_dashboard_static:/src/src/archivematica/dashboard/static:rw
+      - am_dashboard_media:/src/src/archivematica/dashboard/media:rw
+      
+      # The Official Configuration Mounts:
+      - ./config/archivematica/dbsettings:/etc/archivematica/archivematicaCommon/dbsettings:ro
+      - ./config/archivematica/dashboard.conf:/etc/archivematica/archivematica-dashboard/dashboard.conf:ro
+
+    depends_on:
+      mysql:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      gearmand:
+        condition: service_healthy
+      archivematica-storage-service:
+        condition: service_started
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${DASHBOARD_INTERNAL_PORT:-8000}/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        
+        echo '[$(date)] Dashboard: Waiting for database on port 3306...'
+        for i in {1..60}; do
+          if pyenv exec python3 -c 'import socket; socket.create_connection(("mysql", 3306), timeout=2)' 2>/dev/null; then
+            echo '[$(date)] Dashboard: Database is ready!'
+            break
+          fi
+          sleep 2
+        done
+        
+        echo '[$(date)] Dashboard: Running migrations...'
+        pyenv exec python3 -m archivematica.dashboard.manage migrate --noinput
+        
+        echo '[$(date)] Dashboard: Collecting static files...'
+        pyenv exec python3 -m archivematica.dashboard.manage collectstatic --noinput --clear
+        
+        echo '[$(date)] Dashboard: Compiling translations...'
+        pyenv exec python3 -m archivematica.dashboard.manage compilemessages
+        
+        echo '[$(date)] Dashboard: Starting Gunicorn...'
+        exec pyenv exec gunicorn archivematica.dashboard.wsgi:application \
+          --config archivematica/dashboard/install/dashboard.gunicorn-config.py \
+          --bind 0.0.0.0:${DASHBOARD_INTERNAL_PORT:-8000}
+          
+    deploy:
+      resources:
+        limits:
+          cpus: "${DASHBOARD_CPU_LIMIT:-2}"
+          memory: "${DASHBOARD_MEMORY_LIMIT:-2G}"
+        reservations:
+          cpus: "${DASHBOARD_CPU_RESERVE:-1}"
+          memory: "${DASHBOARD_MEMORY_RESERVE:-1G}"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-100m}"
+        max-file: "${LOG_MAX_FILE:-3}"
+
+  # =========================================================================
+  # ARCHIVEMATICA STORAGE SERVICE - STORAGE MANAGEMENT
+  # =========================================================================
+  # Storage Service initialization logic:
+  # 1. Run migrations (idempotent)
+  # 2. Collect static files
+  # 3. Compile translations
+  # 4. Start application
+  #
+  archivematica-storage-service:
+    build:
+      context: ../hack/submodules/archivematica-storage-service
+      dockerfile: Dockerfile
+      args:
+        TARGET: archivematica-storage-service
+        USER_ID: ${USER_ID:-1000}
+        GROUP_ID: ${GROUP_ID:-1000}
+        UBUNTU_VERSION: ${UBUNTU_VERSION:-24.04}
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.10}
+
+    image: archivematica-storage-service:prod-latest
+    container_name: am-storage-service-prod
+    restart: unless-stopped
+    working_dir: /src/src
+
+    environment:
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY not set}"
+      DJANGO_SETTINGS_MODULE: "archivematica.storage_service.storage_service.settings.production"
+      DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,archivematica-storage-service}"
+      ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,archivematica-storage-service}"
+      SS_DB_URL: "mysql://${MYSQL_USER:-archivematica}:${MYSQL_PASSWORD:?MYSQL_PASSWORD not set}@mysql/SS"
+      SS_GNUPG_HOME_PATH: "/var/archivematica/storage_service/.gnupg"
+      SS_PROMETHEUS_ENABLED: "${PROMETHEUS_ENABLED:-true}"
+      SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-false}"
+      CSRF_COOKIE_SECURE: "${CSRF_COOKIE_SECURE:-false}"
+      SS_GUNICORN_BIND: "0.0.0.0:${STORAGE_SERVICE_INTERNAL_PORT:-8001}"
+      FORWARDED_ALLOW_IPS: "*"
+
+      # DJANGO AND SS DATABASE
+      DJANGO_SUPERUSER_USERNAME: "admin"
+      DJANGO_SUPERUSER_EMAIL: "admin@example.com"
+      DJANGO_SUPERUSER_PASSWORD: "${AM_ADMIN_PASSWORD:?error: AM_ADMIN_PASSWORD not set}"
+      DASHBOARD_API_KEY: "${DASHBOARD_API_KEY:-test-dashboard-key}"
+      SS_API_KEY: "${SS_API_KEY:-test-ss-key}"
+      SS_URL: "http://archivematica-storage-service:${STORAGE_SERVICE_INTERNAL_PORT:-8001}"
+
+    volumes:
+      - am_pipeline_data:/var/archivematica/sharedDirectory:rw
+      - am_storage_locations_data:/home/archivematica/storage-locations:rw
+      - am_storage_service_static:/src/src/archivematica/storage_service/static:rw
+      - am_storage_service_media:/src/src/archivematica/storage_service/media:rw
+
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${STORAGE_SERVICE_INTERNAL_PORT:-8001}/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+    # Integrated initialization logic - runs once on first start, idempotent on subsequent starts
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        
+        echo '[$(date)] Storage Service: Waiting for database on port 3306...'
+        for i in {1..60}; do
+          if pyenv exec python3 -c 'import socket; socket.create_connection(("mysql", 3306), timeout=2)' 2>/dev/null; then
+            echo '[$(date)] Storage Service: Database is ready!'
+            break
+          fi
+          sleep 2
+        done
+        
+        echo '[$(date)] Storage Service: Running migrations...'
+        pyenv exec python3 -m archivematica.storage_service.manage migrate --noinput
+        
+        echo '[$(date)] Storage Service: Collecting static files...'
+        pyenv exec python3 -m archivematica.storage_service.manage collectstatic --noinput --clear
+        
+        echo '[$(date)] Storage Service: Compiling translations...'
+        pyenv exec python3 -m archivematica.storage_service.manage compilemessages
+        
+        echo '[$(date)] Storage Service: Starting Gunicorn...'
+        exec pyenv exec gunicorn archivematica.storage_service.storage_service.wsgi:application --config ../install/storage-service.gunicorn-config.py --bind 0.0.0.0:${STORAGE_SERVICE_INTERNAL_PORT:-8001}
+
+    deploy:
+      resources:
+        limits:
+          cpus: "${STORAGE_SERVICE_CPU_LIMIT:-2}"
+          memory: "${STORAGE_SERVICE_MEMORY_LIMIT:-2G}"
+        reservations:
+          cpus: "${STORAGE_SERVICE_CPU_RESERVE:-1}"
+          memory: "${STORAGE_SERVICE_MEMORY_RESERVE:-1G}"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-100m}"
+        max-file: "${LOG_MAX_FILE:-3}"
+
+# ============================================================================
+# NETWORK CONFIGURATION
+# ============================================================================
+
+networks:
+  default:
+    name: am-prod-net
+    driver: bridge

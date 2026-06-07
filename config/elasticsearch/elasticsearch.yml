@@ -1,0 +1,75 @@
+# Elasticsearch 8.x Configuration for Archivematica
+
+cluster:
+  name: archivematica-cluster
+  # initial_master_nodes:
+  #   - am-node
+  # Disk threshold settings
+  routing:
+    allocation:
+      disk:
+        threshold_enabled: true
+        watermark:
+          low: "85%"
+          high: "90%"
+          flood_stage: "95%"
+
+node:
+  name: am-node
+  roles:
+    - master
+    - data
+    - ingest
+
+network:
+  host: 0.0.0.0
+  publish_host: elasticsearch
+
+# Disable security for development (enable in production with proper certs)
+xpack:
+  security:
+    enabled: false
+  ml:
+    enabled: false
+  watcher:
+    enabled: false
+
+# Discovery settings for single node
+discovery:
+  type: single-node
+
+# Memory locking (prevents swapping to disk)
+bootstrap:
+  memory_lock: true
+
+# JVM heap settings are handled via ES_JAVA_OPTS environment variable
+
+# Index settings
+indices:
+  memory:
+    index_buffer_size: "30%"
+
+# Path settings
+path:
+  data: /usr/share/elasticsearch/data
+  logs: /usr/share/elasticsearch/logs
+
+# Logger settings
+logger:
+  level: info
+
+# Action settings
+action:
+  auto_create_index: "+aips,+transfers,-*"
+
+# ============================================================================
+# ARCHIVEMATICA SPECIFIC
+# ============================================================================
+
+# Index template settings for Archivematica indices
+# These are typically managed by Archivematica application
+
+# Set number of replicas to 0 for single-node cluster
+# index:
+#   number_of_replicas: 0
+#   number_of_shards: 1

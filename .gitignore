@@ -1,0 +1,11 @@
+# folder
+./scripts
+./secret
+
+# files
+docker-compose.o*
+.env*
+!.env.example
+*.log
+*.md
+!README.md
