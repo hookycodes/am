@@ -47,6 +47,11 @@ Next, grab the code from this project:
 git clone https://github.com/hookycodes/am.git
 ```
 
+Moving inside:
+```bash
+cd am
+```
+
 ### Step 2: Set up your settings file
 
 We use a hidden file called .env to store all your settings (like passwords and folder locations). I've provided a template called .env.example. Make a copy of it:
