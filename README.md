@@ -8,11 +8,11 @@ This project is designed to help you get Archivematica up and running for testin
 
 The official Archivematica Docker images are incredibly versatile, but they are primarily geared toward specific production environments. I found conservators needing a setup that:
 
-    Uses an .env file: So you can easily change passwords, ports, and settings in one place without having to rewrite complex configuration files.
+i. Uses an .env file: So you can easily change passwords, ports, and settings in one place without having to rewrite complex configuration files.
 
-    Supports multiple architectures: Standard setups often fail on Apple Silicon (ARM64) or Windows WSL2. This build natively accommodates different CPUs.
+ii. Supports multiple architectures: Standard setups often fail on Apple Silicon (ARM64) or Windows WSL2. This build natively accommodates different CPUs.
 
-    Simplifies the startup: By combining initialization scripts directly into the Docker process, you don't need to run separate database-setup containers.
+iii. Simplifies the startup: By combining initialization scripts directly into the Docker process, you don't need to run separate database-setup containers.
 
 What this is **NOT** intended to be:
 
