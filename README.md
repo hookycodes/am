@@ -44,12 +44,12 @@ cd archivematica
 
 Next, grab the code from this project:
 ```bash
-git clone https://github.com/hookycodes/am.git
+git clone https://github.com/hookycodes/am-production.git
 ```
 
 Moving inside:
 ```bash
-cd am
+cd am-production
 ```
 
 ### Step 2: Set up your settings file
