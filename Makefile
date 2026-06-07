@@ -143,7 +143,7 @@ init-db:
 	@docker compose exec -T mysql bash -c 'until mysqladmin ping -h localhost -u root -p$${MYSQL_ROOT_PASSWORD} >/dev/null 2>&1; do echo "waiting..."; sleep 2; done'
 	@echo "MySQL is ready. Running migrations..."
 	@docker compose run --rm --entrypoint="" archivematica-dashboard pyenv exec python3 -m archivematica.dashboard.manage migrate --noinput
-	@docker compose run --rm --entrypoint="" archivematica-storage-service pyenv exec python3 -m archivematica.storage_service.storage_service.manage migrate --noinput
+	@docker compose run --rm --entrypoint="" archivematica-storage-service pyenv exec python3 -m archivematica.storage_service.manage migrate --noinput
 	@docker compose run --rm --entrypoint="" archivematica-dashboard pyenv exec python3 -m archivematica.dashboard.manage install --username=admin --password=admin --email=admin@localhost --org-name=default --org-id=default --api-key=test --ss-url=http://archivematica-storage-service:8000 --ss-user=admin --ss-api-key=test --site-url=http://localhost
 	@echo "✓ Database initialization complete"
 
