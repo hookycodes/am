@@ -61,7 +61,7 @@ cp .env.example .env
 
 Tip: Open the .env file in a text editor, or vs code. If you are on Mac or Windows, you might want to check the TARGET_PLATFORM and USER_ID settings.
 
-Step 3: Build and Start (The Easy Way)
+## Step 3: Build and Start (The Easy Way)
 
 If you just want to get everything running immediately with default settings, I have included a command that builds the system, creates the databases, and turns everything on:
 ```bash
